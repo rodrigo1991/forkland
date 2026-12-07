@@ -5,7 +5,7 @@ use bevy::ecs::query::QueryFilter;
 use bevy::prelude::*;
 
 use crate::AppSystems;
-use crate::art::SpriteAssets;
+use crate::art::{Animation, SpriteAssets, frame, projectile, set_frame, sniper, soldier, turret};
 use crate::camera::GameCamera;
 use crate::level::{KILL_Y, PendingSpawns, SpawnDef, Terrain};
 use crate::physics;
@@ -42,10 +42,6 @@ impl EnemyKind {
             EnemyKind::Drone => Vec2::new(15.0, 8.0),
         }
     }
-
-    fn size(self) -> Vec2 {
-        self.half() * 2.0
-    }
 }
 
 #[derive(Component)]
@@ -61,6 +57,8 @@ pub struct Enemy {
     pub burst: i32,
     pub home: Vec2,
     pub phase: f32,
+    /// Seconds left showing a sniper's firing frame.
+    pub pose: f32,
 }
 
 #[derive(Component)]
@@ -122,13 +120,17 @@ fn spawn_enemy(commands: &mut Commands, sprites: &SpriteAssets, def: SpawnDef) {
         EnemyKind::Turret => Vec2::new(def.x, def.y + half.y),
         _ => Vec2::new(def.x, def.y + half.y),
     };
-    let image = match def.kind {
-        EnemyKind::Runner => sprites.runner[0].clone(),
-        EnemyKind::Sniper => sprites.sniper.clone(),
-        EnemyKind::Turret => sprites.turret_base.clone(),
-        EnemyKind::Dog => sprites.dog[0].clone(),
-        EnemyKind::Drone => sprites.drone.clone(),
+    let mut sprite = match def.kind {
+        EnemyKind::Runner => sprites.soldier.sprite(frame(soldier::RUN, 0)),
+        EnemyKind::Sniper => sprites.sniper.sprite(frame(sniper::AIM, 5)),
+        EnemyKind::Turret => sprites.turret.sprite(frame(turret::IDLE, 0)),
+        EnemyKind::Dog => sprites.dog.sprite(0),
+        EnemyKind::Drone => sprites.drone.sprite(0),
     };
+    sprite.flip_x = matches!(def.kind, EnemyKind::Sniper | EnemyKind::Runner);
+    // Loop the idle machines from a position-based offset so neighbours
+    // don't animate in lockstep.
+    let stagger = (def.x * 0.013).fract();
     let entity = commands
         .spawn((
             RunScoped,
@@ -144,40 +146,65 @@ fn spawn_enemy(commands: &mut Commands, sprites: &SpriteAssets, def: SpawnDef) {
                 burst: 0,
                 home: base,
                 phase: 0.7,
+                pose: 0.0,
             },
-            Sprite {
-                image,
-                custom_size: Some(def.kind.size()),
-                flip_x: def.kind == EnemyKind::Sniper,
-                ..default()
-            },
+            sprite,
             Transform::from_xyz(base.x, base.y, 1.9),
         ))
         .id();
 
-    if def.kind == EnemyKind::Turret {
-        commands.spawn((
-            RunScoped,
-            TurretBarrel { owner: entity },
-            Sprite {
-                image: sprites.turret_barrel.clone(),
-                custom_size: Some(Vec2::new(24.0, 8.0)),
-                ..default()
-            },
-            Transform::from_xyz(base.x, base.y, 2.0),
-        ));
+    match def.kind {
+        EnemyKind::Turret => {
+            commands
+                .entity(entity)
+                .insert(Animation::looping(frame(turret::IDLE, 0), 8, 6.0).offset(stagger));
+            commands.spawn((
+                RunScoped,
+                TurretBarrel { owner: entity },
+                sprites
+                    .turret
+                    .sprite(turret_gun_frame(std::f32::consts::PI)),
+                Transform::from_xyz(base.x, base.y, 2.0),
+            ));
+        }
+        EnemyKind::Drone => {
+            commands
+                .entity(entity)
+                .insert(Animation::looping(0, 8, 16.0).offset(stagger));
+        }
+        _ => {}
     }
 }
 
+/// The turret gun frame closest to `angle` (radians, counter-clockwise from
+/// facing right).
+fn turret_gun_frame(angle: f32) -> usize {
+    let steps = turret::DIRECTIONS as f32;
+    let k = (angle / std::f32::consts::TAU * steps).round() as i32;
+    frame(turret::GUN, 0) + k.rem_euclid(turret::DIRECTIONS as i32) as usize
+}
+
+/// The sniper aim column closest to `degrees` above the horizontal.
+fn sniper_column(degrees: f32) -> usize {
+    sniper::ANGLES
+        .iter()
+        .enumerate()
+        .min_by(|(_, a), (_, b)| {
+            (*a - degrees)
+                .abs()
+                .partial_cmp(&(*b - degrees).abs())
+                .unwrap()
+        })
+        .map_or(5, |(index, _)| index)
+}
+
 fn spawn_pod(commands: &mut Commands, sprites: &SpriteAssets, weapon: Weapon, x: f32) {
+    let row = weapon.pod_index();
     commands.spawn((
         RunScoped,
         Pod { weapon },
-        Sprite {
-            image: sprites.pod[weapon.pod_index()].clone(),
-            custom_size: Some(Vec2::splat(24.0)),
-            ..default()
-        },
+        sprites.pod.sprite(frame(row, 0)),
+        Animation::looping(frame(row, 0), 8, 12.0),
         Transform::from_xyz(x, 110.0, 2.5),
     ));
 }
@@ -212,11 +239,8 @@ fn fire_at(
             vel: direction * speed,
             gravity,
         },
-        Sprite {
-            image: sprites.enemy_bullet.clone(),
-            custom_size: Some(Vec2::splat(8.0)),
-            ..default()
-        },
+        sprites.projectiles.sprite(frame(projectile::ENEMY, 0)),
+        Animation::looping(frame(projectile::ENEMY, 0), 8, 20.0),
         Transform::from_xyz(from.x, from.y, 3.0),
     ));
 }
@@ -249,8 +273,9 @@ fn enemy_ai(
                 let grounded = physics::move_body(&mut pos, &mut enemy.vel, half, &terrain.0, dt);
                 enemy.grounded = grounded;
                 sprite.flip_x = dir < 0.0;
-                enemy.anim += dt * 9.0;
-                sprite.image = sprites.runner[enemy.anim as usize % 2].clone();
+                enemy.anim += dt * 13.0;
+                let row = if grounded { soldier::RUN } else { soldier::AIR };
+                set_frame(&mut sprite, frame(row, enemy.anim as usize));
 
                 enemy.timer -= dt;
                 if enemy.timer <= 0.0 {
@@ -281,7 +306,19 @@ fn enemy_ai(
             }
             EnemyKind::Sniper => {
                 sprite.flip_x = target.is_some_and(|target| target.x < pos.x);
+                let facing = if sprite.flip_x { -1.0 } else { 1.0 };
+                enemy.pose = (enemy.pose - dt).max(0.0);
                 if let Some(target) = target {
+                    let to = target - pos;
+                    let column = sniper_column(to.y.atan2(to.x.abs()).to_degrees());
+                    let row = if enemy.pose > 0.0 {
+                        sniper::FIRE
+                    } else {
+                        sniper::AIM
+                    };
+                    set_frame(&mut sprite, frame(row, column));
+                    let (mx, my) = sniper::MUZZLES[column];
+                    let muzzle = pos + Vec2::new(mx * facing, my);
                     let distance = pos.distance(target);
                     if enemy.flash > 0.0 {
                         enemy.flash -= dt;
@@ -291,16 +328,10 @@ fn enemy_ai(
                             Color::WHITE
                         };
                         if enemy.flash <= 0.0 {
-                            fire_at(
-                                &mut commands,
-                                &sprites,
-                                pos + Vec2::new(0.0, 2.0),
-                                target,
-                                370.0,
-                                0.0,
-                            );
+                            fire_at(&mut commands, &sprites, muzzle, target, 370.0, 0.0);
                             sprite.color = Color::WHITE;
                             enemy.timer = 2.3;
+                            enemy.pose = 0.18;
                         }
                     } else if distance < 480.0 {
                         enemy.timer -= dt;
@@ -317,10 +348,9 @@ fn enemy_ai(
                 let half = enemy.kind.half();
                 let grounded = physics::move_body(&mut pos, &mut enemy.vel, half, &terrain.0, dt);
                 enemy.grounded = grounded;
-                sprite.flip_x = dir > 0.0;
-                enemy.anim += dt * 13.0;
-                sprite.image = sprites.dog[enemy.anim as usize % 2].clone();
-                pos.y += (enemy.anim * 2.6).sin() * 1.2;
+                sprite.flip_x = dir < 0.0;
+                enemy.anim += dt * 16.0;
+                set_frame(&mut sprite, enemy.anim as usize % 8);
             }
             EnemyKind::Drone => {
                 enemy.phase += dt;
@@ -359,7 +389,10 @@ fn turret_ai(
     sprites: Res<SpriteAssets>,
     players: Query<(&Player, &Transform), (With<Player>, Without<Enemy>, Without<TurretBarrel>)>,
     mut turrets: Query<(Entity, &mut Enemy, &Transform), (With<Enemy>, Without<TurretBarrel>)>,
-    mut barrels: Query<(&TurretBarrel, &mut Transform), (With<TurretBarrel>, Without<Enemy>)>,
+    mut barrels: Query<
+        (&TurretBarrel, &mut Transform, &mut Sprite),
+        (With<TurretBarrel>, Without<Enemy>),
+    >,
 ) {
     let dt = time.delta_secs().min(0.05);
     let mut aims: Vec<(Entity, Vec2, f32)> = Vec::new();
@@ -379,11 +412,13 @@ fn turret_ai(
             enemy.phase -= dt;
             if enemy.phase <= 0.0 {
                 let direction = Vec2::from_angle(enemy.aim);
+                // The gun pivots 2px above the base centre.
+                let pivot = pos + Vec2::new(0.0, 2.0);
                 fire_at(
                     &mut commands,
                     &sprites,
-                    pos + direction * 16.0,
-                    pos + direction * 80.0,
+                    pivot + direction * 18.0,
+                    pivot + direction * 80.0,
                     280.0,
                     0.0,
                 );
@@ -398,11 +433,11 @@ fn turret_ai(
         aims.push((entity, pos, enemy.aim));
     }
 
-    for (barrel, mut transform) in &mut barrels {
+    for (barrel, mut transform, mut sprite) in &mut barrels {
         if let Some((_, pos, aim)) = aims.iter().find(|(owner, _, _)| *owner == barrel.owner) {
             transform.translation.x = pos.x;
             transform.translation.y = pos.y;
-            transform.rotation = Quat::from_rotation_z(*aim);
+            set_frame(&mut sprite, turret_gun_frame(*aim));
         }
     }
 }

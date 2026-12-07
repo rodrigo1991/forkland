@@ -1,11 +1,11 @@
 //! Stage 1, "Sea Lion Beach": right-scrolling Falklands terrain, enemy
-//! placements, weapon pods, and the backdrop.
+//! placements, weapon pods, and the layered jungle backdrop.
 
 use bevy::prelude::*;
-use bevy::sprite::Anchor;
+use bevy::sprite::{Anchor, SpriteImageMode};
 
 use crate::AppSystems;
-use crate::art::SpriteAssets;
+use crate::art::{Animation, SpriteAssets, TerrainArt};
 use crate::camera::GameCamera;
 use crate::enemies::EnemyKind;
 use crate::state::{GamePhase, RunScoped, Session};
@@ -67,10 +67,7 @@ pub fn plugin(app: &mut App) {
     app.insert_resource(Terrain(terrain()))
         .add_systems(Startup, spawn_backdrop)
         .add_systems(OnEnter(GamePhase::Playing), spawn_stage)
-        .add_systems(
-            Update,
-            (follow_backdrop, parallax_hills).in_set(AppSystems::Presentation),
-        );
+        .add_systems(Update, scroll_backdrop.in_set(AppSystems::Presentation));
 }
 
 fn ground(x0: f32, x1: f32) -> Block {
@@ -481,14 +478,40 @@ pub const PODS: &[PodDef] = &[
     },
 ];
 
+/// The sky and sea, fixed to the screen.
 #[derive(Component)]
 struct SkyBackdrop;
 
+/// One tile of a horizontally repeating layer that scrolls at `factor` times
+/// the camera speed (above 1.0 it is foreground, rushing past).
 #[derive(Component)]
 struct Parallax {
     factor: f32,
+    width: f32,
     tile: f32,
 }
+
+/// Width of every repeating backdrop layer.
+const LAYER_W: f32 = 1024.0;
+/// River surface; the water is visible in the pits between cliffs.
+const WATER_Y: f32 = -36.0;
+
+// Pixel sizes of the textures in `assets/stage/terrain`.
+const GRASS_H: f32 = 24.0;
+/// Grass blades drawn above the walking surface.
+const BLADES: f32 = 6.0;
+const GRASS_CAP_W: f32 = 16.0;
+const CLIFF_EDGE_W: f32 = 12.0;
+const STONE_EDGE_W: f32 = 8.0;
+const STEEL_TOP_H: f32 = 8.0;
+const STEEL_EDGE_W: f32 = 4.0;
+const LEDGE_H: f32 = 26.0;
+const LEDGE_END_W: f32 = 10.0;
+const BRIDGE_POST_W: f32 = 8.0;
+
+/// Props in `props.png`, row-major.
+const GROUND_PROPS: [usize; 16] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+const ROCK_PROPS: [usize; 4] = [2, 4, 8, 9];
 
 fn spawn_backdrop(mut commands: Commands, sprites: Res<SpriteAssets>) {
     commands.spawn((
@@ -500,26 +523,43 @@ fn spawn_backdrop(mut commands: Commands, sprites: Res<SpriteAssets>) {
         },
         Transform::from_xyz(VIEW_W / 2.0, CAMERA_Y, -20.0),
     ));
-    for (image, factor, bottom, z) in [
-        (sprites.far_hills.clone(), 0.3, -20.0, -18.0),
-        (sprites.near_hills.clone(), 0.55, -40.0, -17.0),
+    // (image, height, scroll factor, bottom edge, z)
+    for (image, height, factor, bottom, z) in [
+        (sprites.far.clone(), 112.0, 0.1, 48.0, -18.0),
+        (sprites.mid.clone(), 240.0, 0.3, -42.0, -16.0),
+        (sprites.near.clone(), 300.0, 0.55, -56.0, -14.0),
+        (sprites.foreground.clone(), 96.0, 1.35, -80.0, 8.0),
     ] {
         for tile in 0..2 {
             commands.spawn((
                 Parallax {
                     factor,
+                    width: LAYER_W,
                     tile: tile as f32,
                 },
                 Sprite {
                     image: image.clone(),
-                    custom_size: Some(Vec2::new(960.0, 200.0)),
+                    custom_size: Some(Vec2::new(LAYER_W, height)),
                     ..default()
                 },
                 Anchor::BOTTOM_CENTER,
-                Transform::from_xyz(tile as f32 * 960.0, bottom, z),
+                Transform::from_xyz(0.0, bottom, z),
             ));
         }
     }
+    let mut water = sprites.water.sprite(0);
+    water.custom_size = Some(Vec2::new(STAGE_END + VIEW_W, sprites.water.cell.y));
+    water.image_mode = SpriteImageMode::Tiled {
+        tile_x: true,
+        tile_y: false,
+        stretch_value: 1.0,
+    };
+    commands.spawn((
+        water,
+        Animation::looping(0, 8, 8.0),
+        Anchor::TOP_LEFT,
+        Transform::from_xyz(-VIEW_W / 2.0, WATER_Y, -10.0),
+    ));
 }
 
 fn spawn_stage(
@@ -532,38 +572,24 @@ fn spawn_stage(
     *camera = GameCamera::default();
     session.intro = 2.6;
 
-    let colors = |kind: BlockKind| match kind {
-        BlockKind::Ground => (Color::srgb(0.28, 0.38, 0.20), Color::srgb(0.42, 0.54, 0.28)),
-        BlockKind::Rock => (Color::srgb(0.30, 0.32, 0.32), Color::srgb(0.44, 0.46, 0.45)),
-        BlockKind::Crate => (Color::srgb(0.34, 0.23, 0.14), Color::srgb(0.48, 0.33, 0.20)),
-        BlockKind::Platform => (Color::srgb(0.36, 0.26, 0.16), Color::srgb(0.54, 0.40, 0.24)),
-    };
-    for block in &terrain.0 {
-        let size = block.max - block.min;
-        let center = (block.min + block.max) / 2.0;
-        let (body, top) = colors(block.kind);
-        commands.spawn((
-            RunScoped,
-            Sprite {
-                image: sprites.white.clone(),
-                color: body,
-                custom_size: Some(size),
-                ..default()
-            },
-            Transform::from_xyz(center.x, center.y, 0.0),
-        ));
-        commands.spawn((
-            RunScoped,
-            Sprite {
-                image: sprites.white.clone(),
-                color: top,
-                custom_size: Some(Vec2::new(size.x, 5.0)),
-                ..default()
-            },
-            Transform::from_xyz(center.x, block.max.y - 2.5, 0.1),
-        ));
-        decorate_block(&mut commands, &sprites, block);
+    let art = &sprites.terrain;
+    let runs = ground_runs(&terrain.0);
+    for run in &runs {
+        solid(&mut commands, art, run, 0.0);
     }
+    for block in &terrain.0 {
+        match block.kind {
+            BlockKind::Ground => {}
+            // Rocks and crates stand on the ground, so they go behind it.
+            BlockKind::Rock | BlockKind::Crate => solid(&mut commands, art, block, -0.6),
+            BlockKind::Platform => {
+                let over_ground =
+                    ground_at(&terrain.0, (block.min.x + block.max.x) / 2.0).is_some();
+                walkway(&mut commands, art, block, over_ground);
+            }
+        }
+    }
+    scatter_props(&mut commands, &sprites, &terrain.0, &runs);
 
     commands.insert_resource(PendingSpawns {
         enemies: SPAWNS.to_vec(),
@@ -571,150 +597,238 @@ fn spawn_stage(
     });
 }
 
-/// Deterministic 0..1 hash used to scatter surface detail without a RNG.
+/// Ground blocks that touch end to end, merged so the cliff texture and grass
+/// run on without a seam.
+fn ground_runs(terrain: &[Block]) -> Vec<Block> {
+    let mut ground: Vec<Block> = terrain
+        .iter()
+        .filter(|block| block.kind == BlockKind::Ground)
+        .copied()
+        .collect();
+    ground.sort_by(|a, b| a.min.x.partial_cmp(&b.min.x).unwrap());
+    let mut runs: Vec<Block> = Vec::new();
+    for block in ground {
+        match runs.last_mut() {
+            Some(last)
+                if (last.max.x - block.min.x).abs() < 0.5
+                    && last.max.y == block.max.y
+                    && last.min.y == block.min.y =>
+            {
+                last.max.x = block.max.x;
+            }
+            _ => runs.push(block),
+        }
+    }
+    runs
+}
+
+/// A texture repeated over `size`, starting from its top-left corner.
+fn tiled(image: &Handle<Image>, size: Vec2, tile_x: bool, tile_y: bool) -> Sprite {
+    Sprite {
+        image: image.clone(),
+        custom_size: Some(size),
+        image_mode: SpriteImageMode::Tiled {
+            tile_x,
+            tile_y,
+            stretch_value: 1.0,
+        },
+        ..default()
+    }
+}
+
+/// Spawn a terrain piece with its top-left corner at `corner`.
+fn piece(commands: &mut Commands, sprite: Sprite, corner: Vec2, z: f32) {
+    commands.spawn((
+        RunScoped,
+        sprite,
+        Anchor::TOP_LEFT,
+        Transform::from_xyz(corner.x, corner.y, z),
+    ));
+}
+
+/// Cliff, boulder pillar or steel bunker block, layered from `z` upwards.
+fn solid(commands: &mut Commands, art: &TerrainArt, block: &Block, z: f32) {
+    let size = block.max - block.min;
+    let top_left = Vec2::new(block.min.x, block.max.y);
+    let (body, left, right, edge) = match block.kind {
+        BlockKind::Rock => (&art.stone, &art.stone_left, &art.stone_right, STONE_EDGE_W),
+        BlockKind::Crate => (&art.steel, &art.steel_left, &art.steel_right, STEEL_EDGE_W),
+        _ => (&art.cliff, &art.cliff_left, &art.cliff_right, CLIFF_EDGE_W),
+    };
+    piece(commands, tiled(body, size, true, true), top_left, z);
+    piece(
+        commands,
+        tiled(left, Vec2::new(edge, size.y), false, true),
+        top_left,
+        z + 0.01,
+    );
+    piece(
+        commands,
+        tiled(right, Vec2::new(edge, size.y), false, true),
+        Vec2::new(block.max.x - edge, block.max.y),
+        z + 0.01,
+    );
+    if block.kind == BlockKind::Crate {
+        piece(
+            commands,
+            tiled(&art.steel_top, Vec2::new(size.x, STEEL_TOP_H), true, false),
+            top_left,
+            z + 0.02,
+        );
+        return;
+    }
+    // Grass over the top, curling down at both ends.
+    let grass_top = block.max.y + BLADES;
+    piece(
+        commands,
+        tiled(
+            &art.grass,
+            Vec2::new(size.x - 2.0 * GRASS_CAP_W, GRASS_H),
+            true,
+            false,
+        ),
+        Vec2::new(block.min.x + GRASS_CAP_W, grass_top),
+        z + 0.05,
+    );
+    for (image, x) in [
+        (&art.grass_left, block.min.x),
+        (&art.grass_right, block.max.x - GRASS_CAP_W),
+    ] {
+        piece(
+            commands,
+            tiled(image, Vec2::new(GRASS_CAP_W, GRASS_H), false, false),
+            Vec2::new(x, grass_top),
+            z + 0.05,
+        );
+    }
+}
+
+/// A one-way platform: a grassy ledge over solid ground, a girder bridge
+/// over a pit.
+fn walkway(commands: &mut Commands, art: &TerrainArt, block: &Block, over_ground: bool) {
+    let width = block.max.x - block.min.x;
+    let top = block.max.y + BLADES;
+    let z = 0.3;
+    if over_ground {
+        piece(
+            commands,
+            tiled(
+                &art.ledge,
+                Vec2::new(width - 2.0 * LEDGE_END_W, LEDGE_H),
+                true,
+                false,
+            ),
+            Vec2::new(block.min.x + LEDGE_END_W, top),
+            z,
+        );
+        for (image, x) in [
+            (&art.ledge_left, block.min.x),
+            (&art.ledge_right, block.max.x - LEDGE_END_W),
+        ] {
+            piece(
+                commands,
+                tiled(image, Vec2::new(LEDGE_END_W, LEDGE_H), false, false),
+                Vec2::new(x, top),
+                z,
+            );
+        }
+    } else {
+        piece(
+            commands,
+            tiled(&art.bridge, Vec2::new(width, LEDGE_H), true, false),
+            Vec2::new(block.min.x, top),
+            z,
+        );
+        for (x, flip) in [(block.min.x, false), (block.max.x, true)] {
+            let mut post = tiled(
+                &art.bridge_post,
+                Vec2::new(BRIDGE_POST_W, LEDGE_H),
+                false,
+                false,
+            );
+            post.flip_x = flip;
+            piece(
+                commands,
+                post,
+                Vec2::new(x - BRIDGE_POST_W / 2.0, top),
+                z + 0.01,
+            );
+        }
+    }
+}
+
+/// Deterministic 0..1 hash used to scatter decoration without an RNG.
 fn hash01(seed: f32) -> f32 {
     (seed.sin() * 43_758.545).fract().abs()
 }
 
-/// Paint grass, stone speckles, crate planks and platform seams on top of the
-/// flat block body so the terrain reads as ground instead of coloured boxes.
-fn decorate_block(commands: &mut Commands, sprites: &SpriteAssets, block: &Block) {
-    let size = block.max - block.min;
-    let sprite = |color: Color, size: Vec2, x: f32, y: f32, z: f32| {
-        (
+/// Bushes, ferns, sandbags and signs planted along the cliff tops (and a few
+/// plants on the boulder pillars), tucked behind the grass blades.
+fn scatter_props(
+    commands: &mut Commands,
+    sprites: &SpriteAssets,
+    terrain: &[Block],
+    runs: &[Block],
+) {
+    let plant = |commands: &mut Commands, index: usize, x: f32, top: f32, z: f32| {
+        commands.spawn((
             RunScoped,
-            Sprite {
-                image: sprites.white.clone(),
-                color,
-                custom_size: Some(size),
-                ..default()
-            },
-            Transform::from_xyz(x, y, z),
-        )
+            sprites.props.sprite(index),
+            Anchor::BOTTOM_CENTER,
+            Transform::from_xyz(x, top - 2.0, z),
+        ));
     };
-    match block.kind {
-        BlockKind::Ground => {
-            let dark = Color::srgb(0.20, 0.29, 0.14);
-            let light = Color::srgb(0.50, 0.63, 0.34);
-            // Darker soil below the grass line so the ground has some depth.
-            commands.spawn(sprite(
-                Color::srgb(0.22, 0.30, 0.15),
-                Vec2::new(size.x, (size.y - 26.0).max(0.0)),
-                block.min.x + size.x / 2.0,
-                block.min.y + (size.y - 26.0) / 2.0,
-                0.02,
-            ));
-            let mut x = block.min.x + 5.0;
-            let mut index = 0;
-            while x < block.max.x - 6.0 {
-                let height = 4.0 + (index % 3) as f32 * 1.5;
-                commands.spawn(sprite(
-                    dark,
-                    Vec2::new(2.0, height),
+    for run in runs {
+        let mut x = run.min.x + 44.0;
+        while x < run.max.x - 44.0 {
+            let roll = hash01(x * 0.37);
+            let covered = terrain.iter().any(|block| {
+                matches!(block.kind, BlockKind::Rock | BlockKind::Crate)
+                    && x > block.min.x - 28.0
+                    && x < block.max.x + 28.0
+            });
+            if !covered && roll > 0.3 {
+                let pick = (hash01(x * 1.71) * GROUND_PROPS.len() as f32) as usize;
+                plant(
+                    commands,
+                    GROUND_PROPS[pick % GROUND_PROPS.len()],
                     x,
-                    block.max.y + height / 2.0,
-                    0.2,
-                ));
-                if index % 2 == 0 {
-                    commands.spawn(sprite(
-                        light,
-                        Vec2::new(1.0, height - 1.0),
-                        x + 3.0,
-                        block.max.y + (height - 1.0) / 2.0,
-                        0.2,
-                    ));
-                }
-                if index % 3 == 1 {
-                    let speck_x = x + 9.0;
-                    let speck_y = block.max.y - 14.0 - (index * 13 % 44) as f32;
-                    commands.spawn(sprite(dark, Vec2::new(4.0, 3.0), speck_x, speck_y, 0.05));
-                }
-                x += 28.0;
-                index += 1;
+                    run.max.y,
+                    0.03,
+                );
             }
+            x += 70.0 + roll * 150.0;
         }
-        BlockKind::Rock => {
-            let dark = Color::srgb(0.23, 0.25, 0.25);
-            let light = Color::srgb(0.50, 0.52, 0.51);
-            commands.spawn(sprite(
-                light,
-                Vec2::new(size.x - 10.0, 3.0),
-                block.min.x + size.x / 2.0,
-                block.max.y - 8.0,
-                0.15,
-            ));
-            for index in 0..5 {
-                let fx = hash01(block.min.x * 0.017 + index as f32 * 0.61);
-                let fy = hash01(block.min.x * 0.031 + index as f32 * 0.43 + 1.7);
-                let sx = block.min.x + 6.0 + fx * (size.x - 12.0);
-                let sy = block.min.y + 10.0 + fy * (size.y - 22.0);
-                let tone = if index % 2 == 0 { dark } else { light };
-                commands.spawn(sprite(tone, Vec2::new(4.0 + fx * 6.0, 3.0), sx, sy, 0.15));
-            }
-        }
-        BlockKind::Crate => {
-            let dark = Color::srgb(0.24, 0.15, 0.09);
-            let light = Color::srgb(0.55, 0.39, 0.24);
-            for fraction in [0.34, 0.67] {
-                commands.spawn(sprite(
-                    dark,
-                    Vec2::new(size.x, 2.0),
-                    block.min.x + size.x / 2.0,
-                    block.min.y + size.y * fraction,
-                    0.15,
-                ));
-            }
-            commands.spawn(sprite(
-                light,
-                Vec2::new(2.0, size.y - 8.0),
-                block.min.x + 6.0,
-                block.min.y + size.y / 2.0,
-                0.15,
-            ));
-            commands.spawn(sprite(
-                dark,
-                Vec2::new(2.0, size.y - 8.0),
-                block.max.x - 6.0,
-                block.min.y + size.y / 2.0,
-                0.15,
-            ));
-        }
-        BlockKind::Platform => {
-            let dark = Color::srgb(0.24, 0.16, 0.09);
-            commands.spawn(sprite(
-                dark,
-                Vec2::new(size.x, 2.0),
-                block.min.x + size.x / 2.0,
-                block.min.y + 1.0,
-                0.15,
-            ));
-            let mut x = block.min.x + 18.0;
-            while x < block.max.x - 6.0 {
-                commands.spawn(sprite(
-                    dark,
-                    Vec2::new(2.0, 5.0),
-                    x,
-                    block.max.y - 5.0,
-                    0.15,
-                ));
-                x += 30.0;
-            }
+    }
+    for block in terrain.iter().filter(|block| block.kind == BlockKind::Rock) {
+        let width = block.max.x - block.min.x;
+        let count = (width / 120.0).floor().max(1.0) as usize;
+        for k in 0..count {
+            let x = block.min.x + width * (k as f32 + 0.5) / count as f32;
+            let pick = (hash01(x * 2.3) * ROCK_PROPS.len() as f32) as usize;
+            plant(
+                commands,
+                ROCK_PROPS[pick % ROCK_PROPS.len()],
+                x,
+                block.max.y,
+                -0.57,
+            );
         }
     }
 }
 
-fn follow_backdrop(camera: Res<GameCamera>, mut sky: Query<&mut Transform, With<SkyBackdrop>>) {
+fn scroll_backdrop(
+    camera: Res<GameCamera>,
+    mut sky: Query<&mut Transform, (With<SkyBackdrop>, Without<Parallax>)>,
+    mut layers: Query<(&Parallax, &mut Transform), Without<SkyBackdrop>>,
+) {
     for mut transform in &mut sky {
         transform.translation.x = camera.x;
         transform.translation.y = CAMERA_Y;
     }
-}
-
-fn parallax_hills(camera: Res<GameCamera>, mut hills: Query<(&Parallax, &mut Transform)>) {
-    for (parallax, mut transform) in &mut hills {
-        let span = 960.0;
-        let scrolled = camera.x * parallax.factor;
-        let base = (scrolled / span).floor() * span;
-        transform.translation.x = base + parallax.tile * span;
+    let left = camera.x - VIEW_W / 2.0;
+    for (layer, mut transform) in &mut layers {
+        let offset = (camera.x * layer.factor).rem_euclid(layer.width);
+        transform.translation.x = left - offset + layer.width * (layer.tile + 0.5);
     }
 }

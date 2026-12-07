@@ -4,7 +4,7 @@
 use bevy::prelude::*;
 
 use crate::AppSystems;
-use crate::art::SpriteAssets;
+use crate::art::{SpriteAssets, commando, frame, set_frame};
 use crate::audio::SoundEffect;
 use crate::camera::GameCamera;
 use crate::fx;
@@ -14,13 +14,14 @@ use crate::physics;
 use crate::state::{GamePhase, RunScoped, Session};
 use crate::weapons::{self, Shot, Weapon};
 
-pub const PLAYER_SIZE: Vec2 = Vec2::new(24.0, 40.0);
 const HALF: Vec2 = Vec2::new(12.0, 20.0);
 const SPEED: f32 = 168.0;
 const JUMP: f32 = 480.0;
 const GRAVITY: f32 = 1050.0;
 const MAX_FALL: f32 = 900.0;
 const START_LIVES: u32 = 3;
+/// How long a fallen commando stays on screen before vanishing.
+const DEATH_SHOWN: f32 = 1.3;
 
 #[derive(Component)]
 pub struct Player {
@@ -39,6 +40,10 @@ pub struct Player {
     pub coyote: f32,
     pub jump_buffer: f32,
     pub anim: f32,
+    /// Jumped rather than walked off a ledge, so airborne frames somersault.
+    pub spin: bool,
+    /// Seconds since the last death; drives the death animation.
+    pub death: f32,
 }
 
 impl Player {
@@ -59,14 +64,46 @@ impl Player {
             coyote: 0.0,
             jump_buffer: 0.0,
             anim: 0.0,
+            spin: false,
+            death: 0.0,
         }
     }
 }
 
-/// The rifle sprite that rotates to the player's aim.
-#[derive(Component)]
-pub struct Gun {
-    pub owner: Entity,
+/// The five pre-rendered rifle aims on the commando sheets.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum AimPose {
+    Forward,
+    DiagonalUp,
+    Up,
+    DiagonalDown,
+    Down,
+}
+
+impl AimPose {
+    fn of(aim: Vec2) -> Self {
+        if aim.x.abs() < 0.1 {
+            if aim.y > 0.0 { Self::Up } else { Self::Down }
+        } else if aim.y > 0.1 {
+            Self::DiagonalUp
+        } else if aim.y < -0.1 {
+            Self::DiagonalDown
+        } else {
+            Self::Forward
+        }
+    }
+
+    /// Where the rifle's muzzle is drawn, relative to the body centre when
+    /// facing right (mirrors `MUZZLE` in `tools/artgen/humans.py`).
+    fn muzzle(self) -> Vec2 {
+        match self {
+            Self::Forward => Vec2::new(22.0, 9.0),
+            Self::DiagonalUp => Vec2::new(17.0, 21.0),
+            Self::Up => Vec2::new(6.0, 27.0),
+            Self::DiagonalDown => Vec2::new(17.0, -3.0),
+            Self::Down => Vec2::new(4.0, -12.0),
+        }
+    }
 }
 
 /// Something hurt a player; handled next by the death system.
@@ -91,8 +128,7 @@ pub fn plugin(app: &mut App) {
             (player_control, player_hits, player_timers, game_over_check)
                 .chain()
                 .in_set(AppSystems::Simulation),
-        )
-        .add_systems(Update, update_guns.in_set(AppSystems::Presentation));
+        );
 }
 
 fn spawn_players(mut commands: Commands, sprites: Res<SpriteAssets>, session: Res<Session>) {
@@ -121,27 +157,11 @@ fn spawn_player(
     character: usize,
     position: Vec2,
 ) {
-    let entity = commands
-        .spawn((
-            RunScoped,
-            Player::new(index, character),
-            Sprite {
-                image: sprites.players[character][0].clone(),
-                custom_size: Some(PLAYER_SIZE),
-                ..default()
-            },
-            Transform::from_xyz(position.x, position.y, 2.0),
-        ))
-        .id();
     commands.spawn((
         RunScoped,
-        Gun { owner: entity },
-        Sprite {
-            image: sprites.gun.clone(),
-            custom_size: Some(Vec2::new(24.0, 8.0)),
-            ..default()
-        },
-        Transform::from_xyz(position.x, position.y, 2.2),
+        Player::new(index, character),
+        sprites.players[character].sprite(frame(commando::IDLE, 0)),
+        Transform::from_xyz(position.x, position.y, 2.0),
     ));
 }
 
@@ -190,6 +210,8 @@ fn player_control(
             player.grounded = false;
             player.coyote = 0.0;
             player.jump_buffer = 0.0;
+            player.spin = true;
+            player.anim = 0.0;
             sounds.write(SoundEffect::Jump);
         }
 
@@ -197,6 +219,7 @@ fn player_control(
         player.grounded = grounded;
         if grounded {
             player.coyote = 0.1;
+            player.spin = false;
         } else {
             player.coyote = (player.coyote - dt).max(0.0);
         }
@@ -241,16 +264,43 @@ fn player_control(
         }
         player.aim = aim;
 
-        let frame = if !grounded {
-            3
+        let pose = AimPose::of(aim);
+        let spinning = !grounded && player.spin;
+        let index = if spinning {
+            player.anim += dt * 16.0;
+            frame(commando::SPIN, player.anim as usize)
+        } else if !grounded {
+            // Dropping off a ledge: hold a stride, rifle on target.
+            player.anim += dt * 10.0;
+            match pose {
+                AimPose::Forward => frame(commando::RUN, 1),
+                AimPose::DiagonalUp => frame(commando::RUN_UP, 1),
+                AimPose::Up => frame(commando::IDLE_UP, 0),
+                AimPose::DiagonalDown => frame(commando::RUN_DOWN, 1),
+                AimPose::Down => frame(commando::FALL_DOWN, player.anim as usize),
+            }
         } else if vx.abs() > 1.0 {
-            player.anim += dt * 9.0;
-            1 + (player.anim as usize % 2)
+            player.anim += dt * 14.0;
+            let row = match pose {
+                AimPose::Forward => commando::RUN,
+                AimPose::DiagonalUp | AimPose::Up => commando::RUN_UP,
+                AimPose::DiagonalDown | AimPose::Down => commando::RUN_DOWN,
+            };
+            frame(row, player.anim as usize)
         } else {
-            0
+            player.anim += dt * 7.0;
+            let row = if pose == AimPose::Up {
+                commando::IDLE_UP
+            } else {
+                commando::IDLE
+            };
+            frame(row, player.anim as usize)
         };
-        sprite.image = sprites.players[player.character][frame].clone();
-        sprite.flip_x = player.facing < 0.0;
+        set_frame(&mut sprite, index);
+        let flip = player.facing < 0.0;
+        if sprite.flip_x != flip {
+            sprite.flip_x = flip;
+        }
 
         player.cooldown = (player.cooldown - dt).max(0.0);
         if controls.fire(player.index) && player.cooldown <= 0.0 {
@@ -259,7 +309,13 @@ fn player_control(
                 .filter(|shot| shot.owner == player.index)
                 .count();
             if in_flight < player.weapon.max_shots() {
-                let muzzle = pos + Vec2::new(0.0, 6.0) + aim * 20.0;
+                let offset = if spinning {
+                    aim * 14.0
+                } else {
+                    let drawn = pose.muzzle();
+                    Vec2::new(drawn.x * player.facing, drawn.y)
+                };
+                let muzzle = pos + offset;
                 weapons::fire(
                     &mut commands,
                     &sprites,
@@ -309,18 +365,29 @@ fn player_hits(
             continue;
         }
         let pos = transform.translation.truncate();
-        fx::explosion(&mut commands, &sprites, pos, 44.0);
+        fx::explosion(&mut commands, &sprites, pos + Vec2::new(0.0, 6.0), 16.0);
         sounds.write(SoundEffect::Death);
         rumbles.write(Rumble::new(player.index, 0.9, 0.6, 420));
         player.lives = player.lives.saturating_sub(1);
         player.dead = true;
+        player.death = 0.0;
         player.respawn = 1.5;
         player.invuln = 0.0;
         player.weapon = Weapon::Rifle;
-        player.vel = Vec2::ZERO;
+        // Blown backwards off the feet (pits just keep swallowing the body).
+        player.vel = if hit.force {
+            Vec2::ZERO
+        } else {
+            Vec2::new(-player.facing * 70.0, 220.0)
+        };
         player.aim = Vec2::X;
-        sprite.flip_x = false;
-        *visibility = Visibility::Hidden;
+        player.spin = false;
+        set_frame(&mut sprite, frame(commando::DEATH, 0));
+        *visibility = if hit.force {
+            Visibility::Hidden
+        } else {
+            Visibility::Visible
+        };
         transform.translation.z = 1.5;
     }
 }
@@ -329,7 +396,6 @@ fn player_timers(
     time: Res<Time>,
     terrain: Res<Terrain>,
     camera: Res<GameCamera>,
-    sprites: Res<SpriteAssets>,
     mut players: Query<(&mut Player, &mut Transform, &mut Sprite, &mut Visibility)>,
 ) {
     let dt = time.delta_secs();
@@ -338,13 +404,34 @@ fn player_timers(
         if !player.dead {
             continue;
         }
-        if player.lives == 0 {
+        player.death += dt;
+        if player.death < DEATH_SHOWN {
+            // The body falls onto the terrain while the death row plays.
+            let mut pos = transform.translation.truncate();
+            let mut vel = player.vel;
+            vel.y = (vel.y - GRAVITY * dt.min(0.05)).max(-MAX_FALL);
+            if physics::move_body(&mut pos, &mut vel, HALF, &terrain.0, dt.min(0.05)) {
+                vel.x = 0.0;
+            }
+            player.vel = vel;
+            transform.translation.x = pos.x;
+            transform.translation.y = pos.y;
+            let step = ((player.death * 10.0) as usize).min(7);
+            set_frame(&mut sprite, frame(commando::DEATH, step));
+            let fading = player.death > DEATH_SHOWN - 0.4 && (player.death * 16.0) as i32 % 2 == 0;
+            *visibility = if pos.y < KILL_Y || fading {
+                Visibility::Hidden
+            } else {
+                Visibility::Visible
+            };
+        } else {
             *visibility = Visibility::Hidden;
+        }
+        if player.lives == 0 {
             continue;
         }
         player.respawn = (player.respawn - dt).max(0.0);
         if player.respawn > 0.0 {
-            *visibility = Visibility::Hidden;
             continue;
         }
         let point = level::respawn_point(&terrain.0, camera.left() + 80.0);
@@ -356,9 +443,11 @@ fn player_timers(
         player.invuln = 2.4;
         player.cooldown = 0.0;
         player.grounded = false;
+        player.spin = false;
         player.facing = 1.0;
         player.aim = Vec2::X;
-        sprite.image = sprites.players[player.character][0].clone();
+        sprite.flip_x = false;
+        set_frame(&mut sprite, frame(commando::IDLE, 0));
         *visibility = Visibility::Visible;
     }
 }
@@ -378,26 +467,5 @@ fn game_over_check(
         }
     } else {
         over.timer = 0.0;
-    }
-}
-
-fn update_guns(
-    players: Query<(&Player, &Transform, &Visibility), (With<Player>, Without<Gun>)>,
-    mut guns: Query<(&Gun, &mut Transform, &mut Visibility), (With<Gun>, Without<Player>)>,
-) {
-    for (gun, mut transform, mut visibility) in &mut guns {
-        let Ok((player, player_transform, player_visibility)) = players.get(gun.owner) else {
-            *visibility = Visibility::Hidden;
-            continue;
-        };
-        *visibility = player_visibility.clone();
-        if player.dead {
-            continue;
-        }
-        let shoulder = player_transform.translation.truncate() + Vec2::new(0.0, 7.0);
-        let pos = shoulder + player.aim * 12.0;
-        transform.translation.x = pos.x;
-        transform.translation.y = pos.y;
-        transform.rotation = Quat::from_rotation_z(player.aim.to_angle());
     }
 }

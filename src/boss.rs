@@ -2,11 +2,10 @@
 //! Costanera plateau, hovers above the arena and unloads aimed bursts, fans
 //! and bombs until it goes down in a chain of explosions.
 
-use bevy::color::Alpha;
 use bevy::prelude::*;
 
 use crate::AppSystems;
-use crate::art::SpriteAssets;
+use crate::art::{Animation, SpriteAssets, frame, gunship, projectile};
 use crate::audio::SoundEffect;
 use crate::camera::GameCamera;
 use crate::enemies::EnemyShot;
@@ -17,6 +16,8 @@ use crate::state::{GamePhase, RunScoped};
 
 const MAX_HP: i32 = 58;
 const HOVER_Y: f32 = 222.0;
+/// Height of the main rotor above the gunship's centre.
+const ROTOR_Y: f32 = 25.0;
 
 #[derive(Component)]
 pub struct Boss {
@@ -73,24 +74,17 @@ fn spawn_boss(
                 entered: false,
                 boom_timer: 0.0,
             },
-            Sprite {
-                image: sprites.heli.clone(),
-                custom_size: Some(Vec2::new(128.0, 52.0)),
-                ..default()
-            },
+            sprites.gunship.sprite(frame(gunship::FLY, 0)),
+            Animation::looping(frame(gunship::FLY, 0), 8, 18.0),
             Transform::from_xyz(start.x, start.y, 2.4),
         ))
         .id();
     commands.spawn((
         RunScoped,
         BossRotor { owner: entity },
-        Sprite {
-            image: sprites.rotor.clone(),
-            custom_size: Some(Vec2::new(150.0, 6.0)),
-            color: Color::srgba(0.35, 0.38, 0.40, 0.85),
-            ..default()
-        },
-        Transform::from_xyz(start.x, start.y + 26.0, 2.5),
+        sprites.rotor.sprite(0),
+        Animation::looping(0, 8, 30.0),
+        Transform::from_xyz(start.x, start.y + ROTOR_Y, 2.5),
     ));
     sounds.write(SoundEffect::BossArrival);
     rumbles.write(Rumble::new(0, 0.45, 0.35, 700));
@@ -122,11 +116,17 @@ fn boss_ai(
     mut next: ResMut<NextState<GamePhase>>,
     players: Query<(&Player, &Transform), (With<Player>, Without<Boss>, Without<BossRotor>)>,
     mut bosses: Query<
-        (Entity, &mut Boss, &mut Transform, &mut Sprite),
+        (
+            Entity,
+            &mut Boss,
+            &mut Transform,
+            &mut Sprite,
+            &mut Animation,
+        ),
         (With<Boss>, Without<Player>, Without<BossRotor>),
     >,
     mut rotors: Query<
-        (Entity, &BossRotor, &mut Transform, &mut Sprite),
+        (Entity, &BossRotor, &mut Transform),
         (With<BossRotor>, Without<Boss>, Without<Player>),
     >,
 ) {
@@ -134,14 +134,17 @@ fn boss_ai(
     let t = time.elapsed_secs();
     let mut anchors: Vec<(Entity, Vec2)> = Vec::new();
 
-    for (entity, mut boss, mut transform, mut sprite) in &mut bosses {
+    for (entity, mut boss, mut transform, mut sprite, mut animation) in &mut bosses {
         let mut pos = transform.translation.truncate();
 
         if boss.dead {
             boss.death_timer -= dt;
             boss.boom_timer -= dt;
             boss.flash = 0.0;
-            sprite.color = Color::srgba(0.45, 0.42, 0.40, 1.0);
+            if animation.first != frame(gunship::DAMAGED, 0) {
+                animation.first = frame(gunship::DAMAGED, 0);
+            }
+            sprite.color = Color::srgb(0.85, 0.82, 0.8);
             transform.rotation =
                 Quat::from_rotation_z((t * 1.6).sin() * 0.18 * boss.death_timer.max(0.0));
             pos.y -= 22.0 * dt;
@@ -172,7 +175,7 @@ fn boss_ai(
                 sounds.write(SoundEffect::Victory);
                 rumbles.write(Rumble::new(0, 1.0, 0.9, 900));
                 commands.entity(entity).despawn();
-                for (rotor_entity, rotor, _, _) in rotors.iter_mut() {
+                for (rotor_entity, rotor, _) in rotors.iter_mut() {
                     if rotor.owner == entity {
                         commands.entity(rotor_entity).despawn();
                     }
@@ -255,13 +258,10 @@ fn boss_ai(
         }
     }
 
-    for (_rotor_entity, rotor, mut transform, mut sprite) in &mut rotors {
+    for (_rotor_entity, rotor, mut transform) in &mut rotors {
         if let Some((_, pos)) = anchors.iter().find(|(owner, _)| *owner == rotor.owner) {
             transform.translation.x = pos.x;
-            transform.translation.y = pos.y + 26.0;
-            let blur = 0.82 + 0.18 * (t * 58.0).sin().abs();
-            sprite.custom_size = Some(Vec2::new(150.0 * blur, 6.0));
-            sprite.color.set_alpha(0.6 + 0.3 * (t * 41.0).sin().abs());
+            transform.translation.y = pos.y + ROTOR_Y;
         }
     }
 }
@@ -280,11 +280,8 @@ fn fire_aimed(
             vel: direction * speed,
             gravity: 0.0,
         },
-        Sprite {
-            image: sprites.enemy_bullet.clone(),
-            custom_size: Some(Vec2::splat(9.0)),
-            ..default()
-        },
+        sprites.projectiles.sprite(frame(projectile::ENEMY, 0)),
+        Animation::looping(frame(projectile::ENEMY, 0), 8, 20.0),
         Transform::from_xyz(from.x, from.y - 14.0, 3.0),
     ));
 }
@@ -300,12 +297,8 @@ fn fire_fan(commands: &mut Commands, sprites: &SpriteAssets, from: Vec2, target:
                 vel: direction * 240.0,
                 gravity: 0.0,
             },
-            Sprite {
-                image: sprites.enemy_bullet.clone(),
-                custom_size: Some(Vec2::splat(8.0)),
-                color: Color::srgb(1.0, 0.78, 0.55),
-                ..default()
-            },
+            sprites.projectiles.sprite(frame(projectile::SHELL, index)),
+            Animation::looping(frame(projectile::SHELL, 0), 8, 20.0).offset(index as f32 * 0.05),
             Transform::from_xyz(from.x, from.y - 12.0, 3.0),
         ));
     }
@@ -320,11 +313,8 @@ fn drop_bombs(commands: &mut Commands, sprites: &SpriteAssets, from: Vec2) {
                 vel: direction * 130.0,
                 gravity: 420.0,
             },
-            Sprite {
-                image: sprites.fireball.clone(),
-                custom_size: Some(Vec2::splat(18.0)),
-                ..default()
-            },
+            sprites.projectiles.sprite(frame(projectile::BOMB, 0)),
+            Animation::looping(frame(projectile::BOMB, 0), 8, 12.0),
             Transform::from_xyz(from.x + (index as f32 - 0.5) * 40.0, from.y - 20.0, 3.0),
         ));
     }

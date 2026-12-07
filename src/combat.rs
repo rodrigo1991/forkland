@@ -3,11 +3,11 @@
 use bevy::prelude::*;
 
 use crate::AppSystems;
-use crate::art::SpriteAssets;
+use crate::art::{Animation, SpriteAssets, frame, sniper, soldier};
 use crate::audio::SoundEffect;
 use crate::boss::Boss;
 use crate::camera::GameCamera;
-use crate::enemies::{Enemy, EnemyShot, Pod, TurretBarrel};
+use crate::enemies::{Enemy, EnemyKind, EnemyShot, Pod, TurretBarrel};
 use crate::fx;
 use crate::input::Rumble;
 use crate::level::{self, KILL_Y, Terrain};
@@ -46,12 +46,12 @@ fn move_shots(
     enemies: Query<(&Transform, &Enemy), (Without<Shot>, Without<Boss>)>,
     bosses: Query<&Transform, (With<Boss>, Without<Shot>, Without<Enemy>)>,
     mut shots: Query<
-        (Entity, &mut Shot, &mut Transform, &mut Sprite),
+        (Entity, &mut Shot, &mut Transform),
         (With<Shot>, Without<Enemy>, Without<Boss>),
     >,
 ) {
     let dt = time.delta_secs().min(0.05);
-    for (entity, mut shot, mut transform, mut sprite) in &mut shots {
+    for (entity, mut shot, mut transform) in &mut shots {
         let pos = transform.translation.truncate();
         if shot.homing {
             let mut best: Option<(f32, Vec2)> = None;
@@ -78,11 +78,6 @@ fn move_shots(
         transform.translation.x += shot.vel.x * dt;
         transform.translation.y += shot.vel.y * dt;
         transform.rotation = Quat::from_rotation_z(shot.vel.to_angle());
-        sprite.custom_size = Some(match shot.damage {
-            2 => Vec2::new(22.0, 4.0),
-            4 => Vec2::new(16.0, 6.0),
-            _ => Vec2::new(8.0, 3.0),
-        });
         shot.life -= dt;
         let pos = transform.translation;
         if shot.life <= 0.0
@@ -114,7 +109,8 @@ fn shots_hit(
         let mut consumed = false;
 
         for (enemy_entity, mut enemy, enemy_transform) in &mut enemies {
-            if shot.hits.contains(&enemy_entity) {
+            // Already killed by another shot this frame (despawn is deferred).
+            if enemy.hp <= 0 || shot.hits.contains(&enemy_entity) {
                 continue;
             }
             let enemy_pos = enemy_transform.translation.truncate();
@@ -128,7 +124,34 @@ fn shots_hit(
                 consumed = !shot.pierce;
                 break;
             }
-            fx::explosion(&mut commands, &sprites, enemy_pos, 38.0);
+            match enemy.kind {
+                EnemyKind::Runner | EnemyKind::Sniper => {
+                    // Infantry get blown off their feet, Contra style.
+                    let (sheet, row) = if enemy.kind == EnemyKind::Runner {
+                        (&sprites.soldier, soldier::DEATH)
+                    } else {
+                        (&sprites.sniper, sniper::DEATH)
+                    };
+                    let away = if shot.vel.x >= 0.0 { 1.0 } else { -1.0 };
+                    fx::explosion(&mut commands, &sprites, pos, 16.0);
+                    fx::corpse(
+                        &mut commands,
+                        sheet,
+                        row,
+                        enemy_pos,
+                        enemy.kind.half(),
+                        away > 0.0,
+                        Vec2::new(away * 80.0, 240.0),
+                    );
+                }
+                EnemyKind::Turret => {
+                    fx::explosion(&mut commands, &sprites, enemy_pos, 44.0);
+                    fx::wreck(&mut commands, &sprites, enemy_pos);
+                }
+                EnemyKind::Dog | EnemyKind::Drone => {
+                    fx::explosion(&mut commands, &sprites, enemy_pos, 38.0);
+                }
+            }
             camera.shake(2.5);
             sounds.write(SoundEffect::Boom);
             rumbles.write(Rumble::new(shot.owner, 0.25, 0.4, 90));
@@ -177,6 +200,7 @@ fn shots_hit(
                 fx::explosion(&mut commands, &sprites, pod_pos, 26.0);
                 sounds.write(SoundEffect::Hit);
                 commands.entity(pod_entity).despawn();
+                let row = pod.weapon.pod_index();
                 commands.spawn((
                     RunScoped,
                     Icon {
@@ -185,11 +209,8 @@ fn shots_hit(
                         landed: false,
                         base_y: pod_pos.y,
                     },
-                    Sprite {
-                        image: sprites.icon[pod.weapon.pod_index()].clone(),
-                        custom_size: Some(Vec2::splat(26.0)),
-                        ..default()
-                    },
+                    sprites.pickup.sprite(frame(row, 0)),
+                    Animation::looping(frame(row, 0), 8, 10.0),
                     Transform::from_xyz(pod_pos.x, pod_pos.y, 2.6),
                 ));
                 consumed = true;

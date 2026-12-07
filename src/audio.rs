@@ -1,5 +1,7 @@
-//! All sound is synthesized at startup: a looping NES-style stage march plus
-//! the effects gameplay asks for through the [`SoundEffect`] message.
+//! Sound: the stage theme is a pre-rendered loop in `assets/audio/` (an
+//! original heroic synth-rock track, regenerated with `tools/musicgen`); every
+//! effect gameplay asks for through the [`SoundEffect`] message is
+//! synthesized at startup.
 
 use std::f32::consts::TAU;
 
@@ -68,6 +70,9 @@ impl Sounds {
 
 impl FromWorld for Sounds {
     fn from_world(world: &mut World) -> Self {
+        let music = world
+            .resource::<AssetServer>()
+            .load("audio/stage_theme.ogg");
         let mut sources = world.resource_mut::<Assets<AudioSource>>();
         let mut add = |bytes: Vec<u8>| {
             sources.add(AudioSource {
@@ -86,7 +91,7 @@ impl FromWorld for Sounds {
             power: add(wav(0.45, power_wave)),
             boss: add(wav(1.3, boss_wave)),
             victory: add(wav(2.2, victory_wave)),
-            music: add(stage_music()),
+            music,
         }
     }
 }
@@ -108,7 +113,7 @@ fn start_stage_music(mut commands: Commands, sounds: Res<Sounds>) {
     commands.spawn((
         DespawnOnExit(GamePhase::Playing),
         AudioPlayer::new(sounds.music.clone()),
-        PlaybackSettings::LOOP.with_volume(Volume::Linear(0.34)),
+        PlaybackSettings::LOOP.with_volume(Volume::Linear(0.24)),
     ));
 }
 
@@ -162,81 +167,6 @@ fn midi(note_number: i32) -> f32 {
 
 fn attack(local: f32) -> f32 {
     (local / 0.005).min(1.0)
-}
-
-// ---------------------------------------------------------------------------
-// Stage music
-// ---------------------------------------------------------------------------
-
-const BPM: f32 = 150.0;
-const EIGHTH: f32 = 60.0 / BPM / 2.0; // 0.2 s
-const BARS: usize = 8;
-const EIGHTHS: usize = BARS * 8;
-
-/// One note per eighth, MIDI numbers, -1 is a rest.
-const LEAD: [i32; EIGHTHS] = [
-    // Am
-    69, 72, 76, 81, 79, 76, 72, 76, // F
-    65, 69, 72, 77, 76, 72, 69, 72, // G
-    67, 71, 74, 79, 77, 74, 71, 74, // E
-    64, 68, 71, 76, 74, 71, 68, 71, // Am
-    69, 72, 76, 81, 83, 81, 79, 76, // F
-    77, 76, 72, 69, 72, 74, 76, 77, // G
-    79, 77, 74, 71, 74, 76, 77, 79, // E
-    76, 74, 71, 68, 71, 74, 76, 79,
-];
-
-/// One root per bar: A2, F2, G2, E2, twice.
-const BASS: [i32; BARS] = [45, 41, 43, 40, 45, 41, 43, 40];
-
-fn stage_music() -> Vec<u8> {
-    let duration = EIGHTHS as f32 * EIGHTH;
-    wav(duration, |t| {
-        let eighth = ((t / EIGHTH) as usize).min(EIGHTHS - 1);
-        let local = t - eighth as f32 * EIGHTH;
-
-        // Lead: bright 25% pulse with a soft attack and a short decay.
-        let lead = if LEAD[eighth] >= 0 {
-            let frequency = midi(LEAD[eighth]);
-            let vibrato = 1.0 + 0.004 * (t * 27.0).sin();
-            let phase = t * frequency * vibrato;
-            let env = attack(local) * (1.0 - local / EIGHTH).max(0.0).powf(0.55);
-            (square(phase, 0.25) * 0.16 + square(phase * 2.0, 0.5) * 0.035) * env
-        } else {
-            0.0
-        };
-
-        // Bass: hollow triangle marching on the root, jumping an octave.
-        let bar = eighth / 8;
-        let step = eighth % 8;
-        let root = BASS[bar];
-        let bass_note = if step == 3 || step == 7 {
-            root + 12
-        } else {
-            root
-        };
-        let bass_frequency = midi(bass_note);
-        let bass_env = attack(local) * (1.0 - local / EIGHTH).max(0.0).powf(0.4);
-        let bass = triangle(t * bass_frequency) * 0.22 * bass_env;
-
-        // Drums: kick on 1 and 3, snare on 2 and 4, hats on every eighth.
-        let beat_local = t % (EIGHTH * 2.0);
-        let kick = {
-            let x = (beat_local / 0.14).min(1.0);
-            let frequency = 118.0 - 78.0 * x;
-            (note(frequency) * beat_local).sin() * (-beat_local * 16.0).exp() * 0.30
-        };
-        let snare_phase = (t + EIGHTH) % (EIGHTH * 4.0);
-        let snare = if snare_phase < 0.14 {
-            let env = (-snare_phase * 26.0).exp();
-            (hash_noise(t) * 0.16 + (note(190.0) * snare_phase).sin() * 0.07) * env
-        } else {
-            0.0
-        };
-        let hat = hash_noise(t) * (-local * 120.0).exp() * 0.045;
-
-        ((lead + bass + kick + snare + hat) * 0.95).tanh() * 0.8
-    })
 }
 
 // ---------------------------------------------------------------------------

@@ -2,7 +2,7 @@
 
 use bevy::prelude::*;
 
-use crate::art::SpriteAssets;
+use crate::art::{Animation, SpriteAssets, frame, projectile};
 use crate::state::RunScoped;
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -106,13 +106,14 @@ impl Weapon {
         }
     }
 
-    fn shot_look(self, sprites: &SpriteAssets) -> (Handle<Image>, Vec2) {
+    /// Row of `projectiles.png` this weapon's shots use.
+    fn projectile_row(self) -> usize {
         match self {
-            Weapon::Rifle => (sprites.bullet.clone(), Vec2::new(9.0, 4.0)),
-            Weapon::Machine => (sprites.bullet.clone(), Vec2::new(8.0, 3.0)),
-            Weapon::Spread => (sprites.bullet.clone(), Vec2::new(7.0, 4.0)),
-            Weapon::Laser => (sprites.laser.clone(), Vec2::new(22.0, 4.0)),
-            Weapon::Missile => (sprites.missile.clone(), Vec2::new(16.0, 6.0)),
+            Weapon::Rifle => projectile::RIFLE,
+            Weapon::Machine => projectile::MACHINE,
+            Weapon::Spread => projectile::SPREAD,
+            Weapon::Laser => projectile::LASER,
+            Weapon::Missile => projectile::MISSILE,
         }
     }
 }
@@ -136,9 +137,9 @@ pub fn fire(
     weapon: Weapon,
     owner: usize,
 ) {
-    let (image, size) = weapon.shot_look(sprites);
+    let row = weapon.projectile_row();
     let base = aim.to_angle();
-    for &offset in weapon.angles() {
+    for (index, &offset) in weapon.angles().iter().enumerate() {
         let direction = Vec2::from_angle(base + offset);
         commands.spawn((
             RunScoped,
@@ -151,11 +152,8 @@ pub fn fire(
                 life: weapon.life(),
                 hits: Vec::new(),
             },
-            Sprite {
-                image: image.clone(),
-                custom_size: Some(size),
-                ..default()
-            },
+            sprites.projectiles.sprite(frame(row, index)),
+            Animation::looping(frame(row, 0), 8, 20.0).offset(index as f32 * 0.05),
             Transform::from_xyz(pos.x, pos.y, 3.0)
                 .with_rotation(Quat::from_rotation_z(direction.to_angle())),
         ));
