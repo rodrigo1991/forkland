@@ -20,8 +20,8 @@ stabs and a full rock kit); the sound effects are synthesized in code.
 cargo run
 ```
 
-The game loads its art from `assets/` next to `Cargo.toml` (or next to the
-executable when run directly), so ship that folder with a release build.
+The game's art and music are embedded in the executable at build time. Release
+bundles are self-contained; you do not need to ship a separate `assets/` folder.
 
 `F` / `F11` toggles borderless fullscreen, `Esc` leaves it.
 

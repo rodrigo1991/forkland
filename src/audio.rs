@@ -1,7 +1,6 @@
-//! Sound: the stage theme is a pre-rendered loop in `assets/audio/` (an
-//! original heroic synth-rock track, regenerated with `tools/musicgen`); every
-//! effect gameplay asks for through the [`SoundEffect`] message is
-//! synthesized at startup.
+//! Sound: the stage theme is an embedded pre-rendered loop (regenerated with
+//! `tools/musicgen`); every effect gameplay asks for through the
+//! [`SoundEffect`] message is synthesized at startup.
 
 use std::f32::consts::TAU;
 
@@ -72,7 +71,7 @@ impl FromWorld for Sounds {
     fn from_world(world: &mut World) -> Self {
         let music = world
             .resource::<AssetServer>()
-            .load("audio/stage_theme.ogg");
+            .load(crate::embedded_assets::path("audio/stage_theme.ogg"));
         let mut sources = world.resource_mut::<Assets<AudioSource>>();
         let mut add = |bytes: Vec<u8>| {
             sources.add(AudioSource {

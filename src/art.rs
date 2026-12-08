@@ -1,5 +1,5 @@
-//! Sprite sheets, stage layers and terrain textures, loaded from the PNGs in
-//! `assets/` (regenerate them with `python3 tools/artgen`).
+//! Sprite sheets, stage layers and terrain textures, embedded from `assets/`
+//! (regenerate them with `python3 tools/artgen`).
 //!
 //! Every animated sheet is a grid of equally sized cells, eight frames per
 //! row. Sprites are drawn 1:1, one texel per world unit, and each cell is
@@ -251,7 +251,7 @@ impl FromWorld for SpriteAssets {
         let white = world.resource_mut::<Assets<Image>>().add(white_image());
         let mut layouts = world.resource_mut::<Assets<TextureAtlasLayout>>();
         let mut sheet = |path: &str, width: u32, height: u32, rows: u32| Sheet {
-            image: server.load(path.to_string()),
+            image: server.load(crate::embedded_assets::path(path)),
             layout: layouts.add(TextureAtlasLayout::from_grid(
                 UVec2::new(width, height),
                 FRAMES as u32,
@@ -281,7 +281,7 @@ impl FromWorld for SpriteAssets {
         let water = sheet("stage/water.png", 128, 48, 1);
         let props = sheet("stage/props.png", 64, 64, 2);
 
-        let load = |path: &str| server.load(path.to_string());
+        let load = |path: &str| server.load(crate::embedded_assets::path(path));
         let terrain = TerrainArt {
             cliff: load("stage/terrain/cliff.png"),
             cliff_left: load("stage/terrain/cliff_left.png"),
